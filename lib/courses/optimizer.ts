@@ -1,3 +1,6 @@
+import { safeBilibiliUrl } from "./catalog";
+import { COURSE_MODULE_KEYS, type CareCourse, type CourseModule } from "./types";
+
 export const RECOMMENDATION_ALGORITHM_VERSION = "care-combination-v1";
 export interface RecommendationCandidate {
   id: string; durationSeconds: number; goals: string[]; purpose: string;
@@ -48,6 +51,57 @@ function validate(input: OptimizationInput) {
   }
 }
 
+export function isRecommendableCourse(
+  course: Pick<CareCourse, "recommendable" | "video">,
+  isAllowedVideoUrl: (url: string) => string | null = safeBilibiliUrl,
+): boolean {
+  return Boolean(
+    course.recommendable &&
+      course.video &&
+      isAllowedVideoUrl(course.video.url) &&
+      Number.isInteger(course.video.durationSeconds) &&
+      (course.video.durationSeconds ?? 0) > 0,
+  );
+}
+
+export function selectBalancedCandidates<T extends { module: CourseModule }>(
+  courses: readonly T[],
+  moduleOrder: readonly CourseModule[] = COURSE_MODULE_KEYS,
+  limit = 20,
+): T[] {
+  if (!Number.isInteger(limit) || limit < 0) throw new Error("Invalid candidate limit");
+  if (limit === 0 || !courses.length) return [];
+  const uniqueModules = [...new Set(moduleOrder)];
+  const buckets = new Map<CourseModule, T[]>();
+  for (const mod of uniqueModules) buckets.set(mod, []);
+  const extra: T[] = [];
+  for (const course of courses) {
+    const bucket = buckets.get(course.module);
+    if (bucket) bucket.push(course);
+    else extra.push(course);
+  }
+  const selected: T[] = [];
+  let round = 0;
+  while (selected.length < limit) {
+    let added = false;
+    for (const mod of uniqueModules) {
+      const bucket = buckets.get(mod);
+      if (bucket && round < bucket.length) {
+        selected.push(bucket[round]);
+        added = true;
+        if (selected.length >= limit) break;
+      }
+    }
+    if (!added) break;
+    round++;
+  }
+  for (const item of extra) {
+    if (selected.length >= limit) break;
+    selected.push(item);
+  }
+  return selected;
+}
+
 /** 移植原项目有限组合评分；时长是硬约束，缺失时长不能伪装成零成本。 */
 export function evaluateCombination(input: OptimizationInput, selectedIds: string[]): RecommendationScore | null {
   validate(input);
@@ -72,8 +126,10 @@ export function evaluateCombination(input: OptimizationInput, selectedIds: strin
     const similarity = input.pairSimilarities[pairKey(candidates[a].id, candidates[b].id)];
     if (similarity !== undefined) pairSum += units(feature(similarity));
     else {
-      const union = new Set([...candidates[a].goals, ...candidates[b].goals]);
-      const overlap = candidates[a].goals.filter(goal => candidates[b].goals.includes(goal));
+      const goalsA = [...new Set(candidates[a].goals)];
+      const goalsB = new Set(candidates[b].goals);
+      const union = new Set([...goalsA, ...goalsB]);
+      const overlap = goalsA.filter(goal => goalsB.has(goal));
       pairSum += units(feature(union.size ? overlap.length / union.size : 1));
     }
   }

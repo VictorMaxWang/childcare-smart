@@ -136,6 +136,7 @@ const ROUTE_TITLE_MAP = [
   { prefix: "/admin/agent", title: "园长 AI 助手" },
   { prefix: "/admin/teachers", title: "教师管理" },
   { prefix: "/admin", title: "园所首页" },
+  { prefix: "/parent/courses", title: "七元课程与智慧推荐" },
   { prefix: "/parent/storybook", title: "成长绘本" },
   { prefix: "/parent/agent", title: "家长 AI 助手" },
   { prefix: "/parent", title: "家长首页" },

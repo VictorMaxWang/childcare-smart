@@ -219,7 +219,7 @@ export function buildPrimaryNavItems(role: AccountRole, options: PrimaryNavOptio
     buildParentHomeItem(options.childId),
     buildParentFeedbackItem(options.childId),
     buildParentGrowthItem(options.childId),
-    { href: parentPath("/parent/courses", options.childId), label: "三元课程", icon: "storybook" },
+    { href: parentPath("/parent/courses", options.childId), label: "七元课程", icon: "storybook" },
     buildParentStorybookItem(options.childId),
     buildParentHealthItem(options.childId),
     buildParentDietItem(options.childId),

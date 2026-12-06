@@ -128,6 +128,8 @@ async function verify(manifest) {
         assert.equal(catalog.data.selectedChildId, child.id); assert.equal(catalog.data.canSave, true);
         assert.deepEqual(new Set(catalog.data.children.map(item => item.id)), new Set(actor.children.map(item => item.id)));
         assert.ok(catalog.data.courses.length > 0);
+        assert.ok(typeof catalog.data.catalogVersion === "string" && catalog.data.catalogVersion.length > 0);
+        assert.equal(new Set(catalog.data.courses.map(item => item.module)).size, 7);
         const course = catalog.data.courses[0], endpoint = `/api/parent/courses/${course.id}/events`;
         const opened = { childId: child.id, type: "opened", requestId: randomUUID() };
         await request(endpoint, opened, [201]); await request(endpoint, opened, [201]);

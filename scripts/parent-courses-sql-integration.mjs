@@ -71,9 +71,11 @@ verify("isolated local normal actors and trusted scopes can be prepared without 
   for (const user of [userA, userA2, userB]) await dbQuery("INSERT INTO app_users (id,username_normalized,display_name,password_hash,role,institution_id,child_ids,is_demo) VALUES (?,?,?,?,?,?,?,0)", [user.id, user.id, user.name, "invalid-synthetic-password-no-login", user.role, user.institutionId, JSON.stringify(user.childIds)]);
   [scopeA, scopeA2, scopeB] = await Promise.all([scopeFor(userA), scopeFor(userA2), scopeFor(userB)]);
   assert.deepEqual(new Set(scopeA.visibleChildren.map(child => child.id)), new Set([childA, childA2]));
-  // 仅本地公共目录夹具刷新元数据时间，使任务领取测试不触发站外核验。
+  // 仅本地公共目录夹具刷新元数据时间，使任务领取测试不触发站外核验；无视频课程不伪造video字段。
   for (const course of CARE_COURSES) {
-    const localCourse = { ...course, video: { ...course.video, verifiedAt: new Date().toISOString(), evidence: "local synthetic metadata fixture; not a new source verification" } };
+    const localCourse = course.video
+      ? { ...course, video: { ...course.video, verifiedAt: new Date().toISOString(), evidence: "local synthetic metadata fixture; not a new source verification" } }
+      : { ...course };
     await dbQuery("INSERT INTO parent_course_catalog (course_id,catalog_version,course_json) VALUES (?,?,?) ON DUPLICATE KEY UPDATE catalog_version=VALUES(catalog_version),course_json=VALUES(course_json)", [course.id, COURSE_CATALOG_VERSION, JSON.stringify(localCourse)]);
   }
 });
@@ -206,6 +208,19 @@ verify("revoked child authorization hides a previously owned task", async () => 
   revokedSnapshot.children.filter(child => userA.childIds.includes(child.id)).forEach(child => { child.parentUserId = userA2.id; });
   const revoked = await getSessionScope({ ...userA, childIds: [] }, { load: async () => revokedSnapshot, save: async () => {} });
   await assert.rejects(getCourseRecommendationJob(revoked, baseJob.jobId), statusIs(404));
+});
+verify("seven-domain job creation accepts new modules and text-only dimensions fail without network calls", async () => {
+  const attempts = blockedNetworkAttempts;
+  for (const mod of ["cognition", "language", "art", "life-care"]) {
+    const job = await createCourseRecommendationJob(scopeA2, jobInput({ childId: childA3, module: mod }));
+    assert.equal(job.status, "pending");
+  }
+  const cognitionJob = await createCourseRecommendationJob(scopeA2, jobInput({ childId: childA3, module: "cognition" }));
+  await runCourseRecommendationJob(scopeA2, cognitionJob.jobId);
+  const done = await getCourseRecommendationJob(scopeA2, cognitionJob.jobId);
+  assert.equal(done.status, "failed");
+  assert.ok(done.error && done.error.includes("暂无适合视频推荐"));
+  assert.equal(blockedNetworkAttempts, attempts, "zero-video dimension must not invoke Bilibili or MaaS");
 });
 verify("learning and task state survive closing and recreating the database pool", async () => {
   const events = await listCourseLearning(scopeA, childA);

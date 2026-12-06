@@ -43,6 +43,11 @@ test("parent nav exposes parent tools without institution or teacher entries", (
 
   assert.equal(navItems[0]?.href, "/parent");
   assert.equal(navItems[0]?.label, "家长首页");
+  assert.equal(
+    navItems.some((item) => item.href === "/parent/courses" && item.label === "七元课程"),
+    true
+  );
+  assert.equal(navItems.some((item) => item.label.includes("三元")), false);
   assert.equal(navItems.some((item) => item.href === "/"), false);
   assert.equal(navItems.some((item) => item.href === "/teacher"), false);
   assert.equal(navItems.some((item) => item.href.startsWith("/admin")), false);
@@ -66,8 +71,13 @@ test("resolvePrimaryNavChildId keeps the session fallback while visible children
 
 test("parent primary navigation carries the resolved child scope", () => {
   const childId = resolvePrimaryNavChildId([], [{ id: "c-owned" }]);
-  const links = buildPrimaryNavItems(PARENT_ROLE, { childId }).map((item) => item.href);
+  const items = buildPrimaryNavItems(PARENT_ROLE, { childId });
+  const links = items.map((item) => item.href);
 
   assert.equal(links.length > 0, true);
   assert.equal(links.every((href) => href.includes("child=c-owned")), true);
+  assert.equal(
+    items.some((item) => item.href === "/parent/courses?child=c-owned" && item.label === "七元课程"),
+    true
+  );
 });

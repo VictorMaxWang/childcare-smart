@@ -1,8 +1,8 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
 import { CARE_COURSES, COURSE_CATALOG_VERSION, safeBilibiliUrl } from "@/lib/courses/catalog";
-import type { CareCourse, CourseLearningEvent, CourseModule, CourseRecommendation, CourseRecommendationJob } from "@/lib/courses/types";
-import { normalizedCosine, pairKey, RECOMMENDATION_ALGORITHM_VERSION, reuseRecommendations, type OptimizationInput } from "@/lib/courses/optimizer";
+import { COURSE_MODULE_KEYS, type CareCourse, type CourseLearningEvent, type CourseModule, type CourseRecommendation, type CourseRecommendationJob, type CourseVideoRef } from "@/lib/courses/types";
+import { isRecommendableCourse, normalizedCosine, pairKey, RECOMMENDATION_ALGORITHM_VERSION, reuseRecommendations, selectBalancedCandidates, type OptimizationInput } from "@/lib/courses/optimizer";
 import { dbQuery, decodeDatabaseJson, encodeDatabaseJson, withDbTransaction } from "@/lib/db/server";
 import { isMaasConfigured, MaasProviderError, requestMaasChat, requestMaasEmbeddings, resolveMaasConfig } from "@/lib/providers/maas/maas-provider";
 import { ApiRouteError } from "@/lib/server/api-errors";
@@ -34,6 +34,7 @@ export function courseAgeMonths(birthDate: string, now = new Date()) {
   return (year - birth.getUTCFullYear()) * 12 + month - 1 - birth.getUTCMonth() - (day < birth.getUTCDate() ? 1 : 0);
 }
 export function videoMetadataIsFresh(course: CareCourse, now = Date.now()) {
+  if (!course.recommendable || !course.video) return false;
   const verified = course.video.verifiedAt ? Date.parse(course.video.verifiedAt) : NaN;
   return course.video.verificationStatus === "verified" && Boolean(safeBilibiliUrl(course.video.url)) && Number.isInteger(course.video.durationSeconds)
     && (course.video.durationSeconds ?? 0) > 0 && Number.isFinite(verified) && verified <= now && now - verified < DAY_MS;
@@ -49,36 +50,59 @@ export function recommendationFailureStatus(error: unknown, upstreamStarted: boo
 }
 export async function parentCourseScope(request: Request) {
   const session = await requireSession(request);
-  if (session.user.role !== "家长") throw new ApiRouteError("forbidden_scope", "三元课程仅家长账号可访问。");
+  if (session.user.role !== "家长") throw new ApiRouteError("forbidden_scope", "七元课程仅家长账号可访问。");
   return getSessionScope(session);
 }
 function requireNormal(scope: SessionScope) {
   if (scope.user.accountKind !== "normal") throw new ApiRouteError("forbidden_scope", "请使用普通账号保存学习记录或生成个性化推荐，演示课程可以直接阅读。");
 }
 function childFor(scope: SessionScope, childId: string) { return requireScopedChild(scope, token(childId, "儿童编号", 100)); }
+export function isSupportedRecommendationModule(value: unknown): value is CourseModule | "all" {
+  return typeof value === "string" && (value === "all" || (COURSE_MODULE_KEYS as readonly string[]).includes(value));
+}
+
+export function resolveCatalogCourse(course: CareCourse, stored?: CareCourse | null): CareCourse {
+  if (!course.recommendable || !course.video) {
+    const { video: _ignored, ...rest } = course;
+    void _ignored;
+    return { ...rest };
+  }
+  const expectedSafeUrl = safeBilibiliUrl(course.video.url);
+  const storedSafeUrl = safeBilibiliUrl(stored?.video?.url ?? "");
+  // 可编辑的公共元数据不能改变课程本身的来源或注入任意 URL，也不能把视频挂载到非推荐微课上。
+  if (
+    stored?.version === course.version &&
+    stored.recommendable !== false &&
+    stored.video &&
+    expectedSafeUrl &&
+    storedSafeUrl === expectedSafeUrl
+  ) {
+    return { ...course, video: { ...course.video, ...stored.video, url: expectedSafeUrl } };
+  }
+  return { ...course, video: { ...course.video } };
+}
+
 export async function loadCourseCatalog() {
   const { rows } = await dbQuery<{ course_id: string; course_json: unknown }>("SELECT course_id, course_json FROM parent_course_catalog");
   const overrides = new Map(rows.map(row => [row.course_id, decodeDatabaseJson<CareCourse>(row.course_json)]));
-  return CARE_COURSES.map(course => {
-    const stored = overrides.get(course.id);
-    // 可编辑的公共元数据不能改变课程本身的来源或注入任意 URL。
-    return stored?.version === course.version && safeBilibiliUrl(stored.video?.url ?? "")
-      ? { ...course, video: stored.video }
-      : { ...course, video: { ...course.video } };
-  });
+  return CARE_COURSES.map((course): CareCourse => resolveCatalogCourse(course, overrides.get(course.id)));
 }
 export async function listCourseLearning(scope: SessionScope, childId: string) {
-  childFor(scope, childId);
+  const child = childFor(scope, childId);
   if (scope.user.accountKind === "demo") return [];
   const { rows } = await dbQuery<{ event_json: unknown; created_at: Date }>(
     "SELECT event_json, created_at FROM parent_course_learning_events WHERE institution_id=? AND user_id=? AND child_id=? ORDER BY event_sequence DESC LIMIT 200",
-    [scope.institutionId, scope.user.id, childId],
+    [scope.institutionId, scope.user.id, child.id],
   );
-  return rows.map(row => ({ ...decodeDatabaseJson<CourseLearningEvent>(row.event_json)!, createdAt: new Date(row.created_at).toISOString() }));
+  return rows.flatMap(row => {
+    const event = decodeDatabaseJson<CourseLearningEvent>(row.event_json);
+    return event ? [{ ...event, createdAt: new Date(row.created_at).toISOString() }] : [];
+  });
 }
 export async function getParentCourses(scope: SessionScope, requestedChild?: string | null) {
-  const childId = requestedChild || scope.visibleChildren[0]?.id || null;
-  const child = childId ? childFor(scope, childId) : null;
+  const rawChildId = requestedChild || scope.visibleChildren[0]?.id || null;
+  const child = rawChildId ? childFor(scope, rawChildId) : null;
+  const childId = child?.id ?? null;
   const months = child ? courseAgeMonths(child.birthDate) : null;
   const courses = await loadCourseCatalog();
   return {
@@ -93,7 +117,7 @@ export async function getParentCourses(scope: SessionScope, requestedChild?: str
 }
 export async function saveCourseLearning(scope: SessionScope, courseId: string, input: Record<string, unknown>) {
   requireNormal(scope);
-  const childId = token(input.childId, "儿童编号", 100), child = childFor(scope, childId);
+  const child = childFor(scope, token(input.childId, "儿童编号", 100)), childId = child.id;
   const ageMonths = courseAgeMonths(child.birthDate);
   if (ageMonths === null) throw new ApiRouteError("invalid_request", "儿童出生日期无效，请先修正档案。");
   const course = (await loadCourseCatalog()).find(item => item.id === courseId);
@@ -101,10 +125,10 @@ export async function saveCourseLearning(scope: SessionScope, courseId: string, 
   if (ageMonths < course.minAgeMonths || ageMonths > course.maxAgeMonths) throw new ApiRouteError("forbidden_scope", "该课程不适合当前儿童月龄。");
   const requestId = token(input.requestId, "请求编号");
   const type = input.type;
-  if (!["opened", "answer", "practice", "feedback"].includes(String(type))) throw new ApiRouteError("invalid_request", "学习事件无效。");
+  if (typeof type !== "string" || !["opened", "answer", "practice", "feedback"].includes(type)) throw new ApiRouteError("invalid_request", "学习事件无效。");
   if (type === "answer" && (!Number.isInteger(input.answer) || Number(input.answer) < 0 || Number(input.answer) >= course.question.choices.length)) throw new ApiRouteError("invalid_request", "请选择有效答案。");
   if (type === "practice" && typeof input.completed !== "boolean") throw new ApiRouteError("invalid_request", "请明确填写实践完成情况。");
-  if (type === "feedback" && !["helpful", "not-helpful", "too-long", "tried"].includes(String(input.feedback))) throw new ApiRouteError("invalid_request", "反馈选项无效。");
+  if (type === "feedback" && (typeof input.feedback !== "string" || !["helpful", "not-helpful", "too-long", "tried"].includes(input.feedback))) throw new ApiRouteError("invalid_request", "反馈选项无效。");
   if (typeof input.note === "string" && input.note.length > MAX_EVENT_NOTE) throw new ApiRouteError("invalid_request", "备注不能超过500字。");
   const event: CourseLearningEvent = {
     requestId, courseId, courseVersion: course.version, type: type as CourseLearningEvent["type"],
@@ -115,7 +139,7 @@ export async function saveCourseLearning(scope: SessionScope, courseId: string, 
   };
   if (input.recommendationJobId) {
     const job = await getCourseRecommendationJob(scope, token(input.recommendationJobId, "推荐编号", 100));
-    if (job.childId !== childId || !job.result?.courseIds.includes(courseId)) throw new ApiRouteError("forbidden_scope", "该课程不属于当前推荐。");
+    if (job.childId !== childId || !Array.isArray(job.result?.courseIds) || !job.result.courseIds.includes(courseId)) throw new ApiRouteError("forbidden_scope", "该课程不属于当前推荐。");
     event.recommendationJobId = job.jobId;
   }
   return withDbTransaction(async connection => {
@@ -134,24 +158,26 @@ function publicJob(row: JobRow): CourseRecommendationJob {
   return { jobId: row.job_id, requestId: row.request_id, childId: row.child_id, status: row.status, result: decodeDatabaseJson<CourseRecommendation>(row.result_json), error: row.error_text, createdAt: new Date(row.created_at).toISOString(), expiresAt: new Date(row.expires_at).toISOString() };
 }
 export async function getCourseRecommendationJob(scope: SessionScope, jobId: string) {
-  const { rows } = await dbQuery<JobRow>("SELECT * FROM parent_course_recommendation_jobs WHERE job_id=? AND institution_id=? AND user_id=? LIMIT 1", [token(jobId, "推荐编号", 100), scope.institutionId, scope.user.id]);
+  const cleanJobId = token(jobId, "推荐编号", 100);
+  const { rows } = await dbQuery<JobRow>("SELECT * FROM parent_course_recommendation_jobs WHERE job_id=? AND institution_id=? AND user_id=? LIMIT 1", [cleanJobId, scope.institutionId, scope.user.id]);
   if (!rows[0]) throw new ApiRouteError("not_found", "推荐任务不存在。");
   childFor(scope, rows[0].child_id);
-  await dbQuery("UPDATE parent_course_recommendation_jobs SET status='unknown',error_text='任务中断且上游结果未知，请确认后重新生成。' WHERE job_id=? AND status='running' AND updated_at < DATE_SUB(NOW(),INTERVAL 5 MINUTE)", [jobId]);
-  const refreshed = await dbQuery<JobRow>("SELECT * FROM parent_course_recommendation_jobs WHERE job_id=? AND institution_id=? AND user_id=?", [jobId, scope.institutionId, scope.user.id]);
+  await dbQuery("UPDATE parent_course_recommendation_jobs SET status='unknown',error_text='任务中断且上游结果未知，请确认后重新生成。' WHERE job_id=? AND status='running' AND updated_at < DATE_SUB(NOW(),INTERVAL 5 MINUTE)", [cleanJobId]);
+  const refreshed = await dbQuery<JobRow>("SELECT * FROM parent_course_recommendation_jobs WHERE job_id=? AND institution_id=? AND user_id=?", [cleanJobId, scope.institutionId, scope.user.id]);
+  if (!refreshed.rows[0]) throw new ApiRouteError("not_found", "推荐任务不存在。");
   return publicJob(refreshed.rows[0]);
 }
 interface RecommendationInput { childId: string; module: CourseModule | "all"; budgetMinutes: 5 | 10 | 20; dataVersion: string; facts: Record<string, unknown>; feedback: CourseLearningEvent[] }
 export async function createCourseRecommendationJob(scope: SessionScope, input: Record<string, unknown>) {
   requireNormal(scope);
-  const childId = token(input.childId, "儿童编号", 100), child = childFor(scope, childId);
+  const child = childFor(scope, token(input.childId, "儿童编号", 100)), childId = child.id;
   const ageMonths = courseAgeMonths(child.birthDate);
   if (ageMonths === null) throw new ApiRouteError("invalid_request", "儿童出生日期无效，请先修正档案。");
   if (process.env.AI_SERVICE_UNAVAILABLE === "1" || !isMaasConfigured()) throw new ApiRouteError("provider_unavailable", "智慧推荐服务暂不可用，课程阅读和已保存进度不受影响。");
   const requestId = token(input.requestId, "请求编号");
-  if (![5, 10, 20].includes(Number(input.budgetMinutes))) throw new ApiRouteError("invalid_request", "视频预算只能选择5、10或20分钟。");
+  if (typeof input.budgetMinutes !== "number" || !Number.isInteger(input.budgetMinutes) || ![5, 10, 20].includes(input.budgetMinutes)) throw new ApiRouteError("invalid_request", "视频预算只能选择5、10或20分钟。");
   const selectedModule = input.module ?? "all";
-  if (!["all", "nutrition", "psychology", "movement"].includes(String(selectedModule))) throw new ApiRouteError("invalid_request", "课程模块无效。");
+  if (!isSupportedRecommendationModule(selectedModule)) throw new ApiRouteError("invalid_request", "课程模块无效。");
   const feedback = (await listCourseLearning(scope, childId)).filter(event => event.type === "feedback");
   const snapshot = scope.scopedSnapshot;
   const facts = {
@@ -160,7 +186,7 @@ export async function createCourseRecommendationJob(scope: SessionScope, input: 
     meals: snapshot.meals.filter(record => record.childId === childId).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7).map(record => ({ date: record.date, intake: record.intakeLevel })),
     growth: snapshot.growth.filter(record => record.childId === childId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 7).map(record => ({ date: record.createdAt, category: record.category, needsAttention: record.needsAttention })),
   };
-  const payload: RecommendationInput = { childId, module: selectedModule as RecommendationInput["module"], budgetMinutes: Number(input.budgetMinutes) as 5 | 10 | 20, dataVersion: hash({ facts, feedback }), facts, feedback };
+  const payload: RecommendationInput = { childId, module: selectedModule as RecommendationInput["module"], budgetMinutes: input.budgetMinutes as 5 | 10 | 20, dataVersion: hash({ facts, feedback }), facts, feedback };
   const config = resolveMaasConfig();
   const cacheKey = hash({ institution: scope.institutionId, user: scope.user.id, ...payload, catalog: COURSE_CATALOG_VERSION, algorithm: RECOMMENDATION_ALGORITHM_VERSION, textModel: config.textModel, embedding: config.embeddingModel, endpoint: config.baseUrl });
   return withDbTransaction(async connection => {
@@ -186,8 +212,10 @@ export async function createCourseRecommendationJob(scope: SessionScope, input: 
 async function refreshVideoMetadata(courses: CareCourse[]) {
   const refreshed: CareCourse[] = [];
   for (const course of courses) {
+    const video = course.video;
+    if (!course.recommendable || !video) continue;
     if (videoMetadataIsFresh(course)) { refreshed.push(course); continue; }
-    const safe = safeBilibiliUrl(course.video.url);
+    const safe = safeBilibiliUrl(video.url);
     if (!safe) continue;
     const link = new URL(safe), bvid = link.pathname.split("/")[2];
     const response = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, { signal: AbortSignal.timeout(8000), headers: { "User-Agent": "SmartChildcare-CourseCatalog/1.0" }, redirect: "error", cache: "no-store" });
@@ -199,7 +227,7 @@ async function refreshVideoMetadata(courses: CareCourse[]) {
     if (link.searchParams.has("p") && !selected) continue;
     const duration = selected?.duration ?? payload.data.duration;
     if (!Number.isInteger(duration) || !duration || duration < 1) continue;
-    const item: CareCourse = { ...course, video: { ...course.video, title: selected?.part || payload.data.title || course.video.title, author: payload.data.owner?.name || course.video.author, durationSeconds: duration, verifiedAt: new Date().toISOString(), verificationStatus: "verified", evidence: "B站公开元数据接口核验免费状态、当前分P及实际时长；未下载或转载。" } };
+    const item: CareCourse = { ...course, video: { ...video, url: safe, title: selected?.part || payload.data.title || video.title, author: payload.data.owner?.name || video.author, durationSeconds: duration, verifiedAt: new Date().toISOString(), verificationStatus: "verified", evidence: "B站公开元数据接口核验免费状态、当前分P及实际时长；未下载或转载。" } };
     await dbQuery("INSERT INTO parent_course_catalog (course_id,catalog_version,course_json) VALUES (?,?,?) ON DUPLICATE KEY UPDATE catalog_version=VALUES(catalog_version),course_json=VALUES(course_json)", [item.id, COURSE_CATALOG_VERSION, encodeDatabaseJson(item)]);
     refreshed.push(item);
   }
@@ -209,27 +237,86 @@ async function refreshVideoMetadata(courses: CareCourse[]) {
 async function generateRecommendation(input: RecommendationInput, institutionId: string, userId: string, onRequestStart: () => void): Promise<CourseRecommendation> {
   const deadlineAtMs = Date.now() + 150000;
   const months = Number(input.facts.ageMonths);
-  const eligible = (await loadCourseCatalog()).filter(course => (input.module === "all" || course.module === input.module) && months >= course.minAgeMonths && months <= course.maxAgeMonths);
-  const courses = (await refreshVideoMetadata(eligible)).filter(course => videoMetadataIsFresh(course)).slice(0, 20);
+  const ageAndModule = (await loadCourseCatalog()).filter(course => (input.module === "all" || course.module === input.module) && months >= course.minAgeMonths && months <= course.maxAgeMonths);
+  const recommendablePool = ageAndModule.filter(course => course.recommendable && Boolean(course.video));
+  if (!recommendablePool.length) {
+    throw new ApiRouteError(
+      "invalid_request",
+      "当前所选维度或月龄暂无适合视频推荐的候选课程（仅提供图文微课与参考链接），请直接阅读微课或切换“全部七元课程”后再生成推荐。",
+    );
+  }
+  const refreshed = await refreshVideoMetadata(recommendablePool);
+  const verified = refreshed.filter(
+    (course): course is CareCourse & { video: CourseVideoRef } =>
+      isRecommendableCourse(course) && videoMetadataIsFresh(course) && Boolean(course.video),
+  );
+  const courses = selectBalancedCandidates(verified, COURSE_MODULE_KEYS, 20);
   if (!courses.length) throw new ApiRouteError("provider_unavailable", "当前没有已核验且适龄的视频课程，请先阅读微课或稍后更新推荐。");
   const allowedGoals = [...new Set(courses.flatMap(course => course.goals))];
   const chat = await requestMaasChat({ json: true, maxTokens: 800, deadlineAtMs, onRequestStart, messages: [
     { role: "system", content: "你为婴幼儿家长选择通用照护学习目标，不诊断、不编造事实。仅返回JSON：{\"goals\":[从允许列表选择1到3项],\"reason\":\"简短说明已有事实与学习目标关系；资料稀疏就明确说明\"}。不得返回姓名、视频链接或新增目标。" },
     { role: "user", content: JSON.stringify({ facts: input.facts, allowedGoals, requestedModule: input.module }) },
   ] });
-  let selected: { goals?: unknown; reason?: unknown };
-  try { selected = JSON.parse(chat.text.replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, "")); } catch { throw new ApiRouteError("provider_unavailable", "学习目标生成格式无效，请稍后重试。"); }
+  let parsedSelected: unknown;
+  try { parsedSelected = JSON.parse(chat.text.replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, "")); } catch { throw new ApiRouteError("provider_unavailable", "学习目标生成格式无效，请稍后重试。"); }
+  if (!parsedSelected || typeof parsedSelected !== "object" || Array.isArray(parsedSelected)) {
+    throw new ApiRouteError("provider_unavailable", "学习目标生成格式无效，请稍后重试。");
+  }
+  const selected = parsedSelected as { goals?: unknown; reason?: unknown };
   const goals = Array.isArray(selected.goals) ? [...new Set(selected.goals.filter((goal): goal is string => typeof goal === "string" && allowedGoals.includes(goal)))].slice(0, 3) : [];
-  if (!goals.length || typeof selected.reason !== "string") throw new ApiRouteError("provider_unavailable", "学习目标生成不完整，没有生成占位推荐。");
+  const reason = typeof selected.reason === "string" ? selected.reason.trim() : "";
+  if (!goals.length || !reason) throw new ApiRouteError("provider_unavailable", "学习目标生成不完整，没有生成占位推荐。");
   const config = resolveMaasConfig(), identity = `${config.baseUrl}|${config.embeddingModel}`;
   const texts = courses.map(course => `${course.title}\n${course.summary}\n${course.goals.join("、")}`);
   const vectorKey = hash({ identity, catalog: COURSE_CATALOG_VERSION, texts });
+  const isValidVector = (v: unknown, expectedDim?: number): v is number[] =>
+    Array.isArray(v) &&
+    v.length > 0 &&
+    (expectedDim === undefined || v.length === expectedDim) &&
+    v.every(Number.isFinite) &&
+    v.some(x => x !== 0);
+  const isValidVectorMatrix = (candidate: unknown, expectedCount: number, expectedDim?: number): candidate is number[][] =>
+    Array.isArray(candidate) &&
+    candidate.length === expectedCount &&
+    candidate.every(v => isValidVector(v, expectedDim));
+
   const { rows } = await dbQuery<{ model_identity: string; dimensions: number; vectors_json: unknown }>("SELECT model_identity,dimensions,vectors_json FROM parent_course_semantic_cache WHERE cache_key=? AND expires_at>NOW()", [vectorKey]);
-  let vectors = rows[0]?.model_identity === identity ? decodeDatabaseJson<number[][]>(rows[0].vectors_json) : null;
-  let query: number[], embeddingModel: string;
-  if (vectors?.length === courses.length) {
-    const result = await requestMaasEmbeddings([goals.join("、")], { deadlineAtMs, onRequestStart }); query = result.vectors[0]; embeddingModel = result.model;
-  } else {
+  const cachedRow = rows[0];
+  let vectors: number[][] | null = null;
+  if (cachedRow) {
+    const decoded = cachedRow.model_identity === identity ? decodeDatabaseJson<number[][]>(cachedRow.vectors_json) : null;
+    if (
+      cachedRow.model_identity === identity &&
+      Number.isInteger(cachedRow.dimensions) &&
+      cachedRow.dimensions > 0 &&
+      isValidVectorMatrix(decoded, courses.length, cachedRow.dimensions)
+    ) {
+      vectors = decoded;
+    } else {
+      await dbQuery("DELETE FROM parent_course_semantic_cache WHERE cache_key=?", [vectorKey]);
+    }
+  }
+  let query: number[] | undefined;
+  let embeddingModel = config.embeddingModel;
+  if (vectors) {
+    const result = await requestMaasEmbeddings([goals.join("、")], { deadlineAtMs, onRequestStart });
+    if (result.model !== config.embeddingModel) {
+      await dbQuery("DELETE FROM parent_course_semantic_cache WHERE cache_key=?", [vectorKey]);
+      throw new ApiRouteError("provider_unavailable", "向量模型或维度已变化，已废弃旧语义缓存；请重新生成。");
+    }
+    const candidateQuery = result.vectors[0];
+    if (!isValidVector(candidateQuery)) {
+      throw new ApiRouteError("provider_unavailable", "语义向量结果无效。");
+    }
+    if (!isValidVectorMatrix(vectors, courses.length, candidateQuery.length) || cachedRow?.dimensions !== candidateQuery.length) {
+      await dbQuery("DELETE FROM parent_course_semantic_cache WHERE cache_key=?", [vectorKey]);
+      vectors = null;
+    } else {
+      query = candidateQuery;
+      embeddingModel = result.model;
+    }
+  }
+  if (!vectors || !query) {
     // 网关批次上限为10；20候选也只能顺序分批，同一批失败不会自动重发。
     const embeddingInputs = [...texts, goals.join("、")], combinedVectors: number[][] = [];
     embeddingModel = config.embeddingModel;
@@ -240,12 +327,11 @@ async function generateRecommendation(input: RecommendationInput, institutionId:
     }
     if (combinedVectors.length !== texts.length + 1) throw new ApiRouteError("provider_unavailable", "语义向量结果数量无效。");
     vectors = combinedVectors.slice(0, courses.length); query = combinedVectors[courses.length];
-    vectors.forEach(vector => normalizedCosine(query, vector));
+    if (!isValidVector(query) || !isValidVectorMatrix(vectors, courses.length, query.length)) {
+      throw new ApiRouteError("provider_unavailable", "语义向量结果无效。");
+    }
+    vectors.forEach(vector => normalizedCosine(query!, vector));
     await dbQuery("INSERT INTO parent_course_semantic_cache (cache_key,model_identity,dimensions,vectors_json,expires_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE model_identity=VALUES(model_identity),dimensions=VALUES(dimensions),vectors_json=VALUES(vectors_json),expires_at=VALUES(expires_at)", [vectorKey, identity, query.length, encodeDatabaseJson(vectors), new Date(Date.now() + DAY_MS)]);
-  }
-  if (embeddingModel !== config.embeddingModel || (rows[0] && rows[0].dimensions !== query.length)) {
-    await dbQuery("DELETE FROM parent_course_semantic_cache WHERE cache_key=?", [vectorKey]);
-    throw new ApiRouteError("provider_unavailable", "向量模型或维度已变化，已废弃旧语义缓存；请重新生成。");
   }
   const latestFeedback = new Map<string, CourseLearningEvent>();
   input.feedback.filter(event => event.type === "feedback").forEach(event => { if (!latestFeedback.has(event.courseId)) latestFeedback.set(event.courseId, event); });
@@ -260,31 +346,35 @@ async function generateRecommendation(input: RecommendationInput, institutionId:
   };
   const old = await dbQuery<{ result_json: unknown }>("SELECT result_json FROM parent_course_recommendation_jobs WHERE institution_id=? AND user_id=? AND child_id=? AND status='completed' ORDER BY created_at DESC LIMIT 1", [institutionId, userId, input.childId]);
   const previous = decodeDatabaseJson<CourseRecommendation>(old.rows[0]?.result_json);
-  const result = reuseRecommendations(optimization, previous?.algorithmVersion === RECOMMENDATION_ALGORITHM_VERSION ? previous.courseIds : []);
+  const previousIds = previous?.algorithmVersion === RECOMMENDATION_ALGORITHM_VERSION && Array.isArray(previous.courseIds)
+    ? previous.courseIds.filter((id): id is string => typeof id === "string")
+    : [];
+  const result = reuseRecommendations(optimization, previousIds);
   // 独立复核实际资源集合，不信任模型返回的时长、URL或组合。
   if (result.score.durationSeconds > optimization.budgetSeconds || result.ids.some(id => !courses.find(course => course.id === id))) throw new Error("Recommendation verification failed");
-  return { courseIds: result.ids, reason: result.ids.length ? selected.reason.slice(0, 500) : "当前预算内没有适合的已核验组合，可增加视频时间预算或先阅读微课。", goals, score: result.score, algorithmVersion: RECOMMENDATION_ALGORITHM_VERSION, model: chat.model, embeddingModel, embeddingDimension: query.length, reused: result.reused };
+  return { courseIds: result.ids, reason: result.ids.length ? reason.slice(0, 500) : "当前预算内没有适合的已核验组合，可增加视频时间预算或先阅读微课。", goals, score: result.score, algorithmVersion: RECOMMENDATION_ALGORITHM_VERSION, model: chat.model, embeddingModel, embeddingDimension: query.length, reused: result.reused };
 }
 
 /** 仅 pending 可以被工作者领取。running 中断后标记 unknown，不自动重复付费请求。 */
 export async function runCourseRecommendationJob(scope: SessionScope, jobId: string) {
   const job = await getCourseRecommendationJob(scope, jobId);
   if (job.status !== "pending") return;
+  const cleanJobId = job.jobId;
   const claimed = await withDbTransaction(async connection => {
-    const [result] = await connection.execute("UPDATE parent_course_recommendation_jobs SET status='running' WHERE job_id=? AND institution_id=? AND user_id=? AND status='pending'", [jobId, scope.institutionId, scope.user.id]);
+    const [result] = await connection.execute("UPDATE parent_course_recommendation_jobs SET status='running' WHERE job_id=? AND institution_id=? AND user_id=? AND status='pending'", [cleanJobId, scope.institutionId, scope.user.id]);
     return (result as { affectedRows: number }).affectedRows === 1;
   });
   if (!claimed) return;
   let upstreamStarted = false;
   try {
-    const { rows } = await dbQuery<JobRow>("SELECT * FROM parent_course_recommendation_jobs WHERE job_id=? AND institution_id=? AND user_id=?", [jobId, scope.institutionId, scope.user.id]);
+    const { rows } = await dbQuery<JobRow>("SELECT * FROM parent_course_recommendation_jobs WHERE job_id=? AND institution_id=? AND user_id=?", [cleanJobId, scope.institutionId, scope.user.id]);
     const input = decodeDatabaseJson<RecommendationInput>(rows[0].input_json);
     if (!input) throw new Error("Invalid stored recommendation input");
     const result = await generateRecommendation(input, scope.institutionId, scope.user.id, () => { upstreamStarted = true; });
-    await dbQuery("UPDATE parent_course_recommendation_jobs SET status='completed',result_json=?,error_text=NULL WHERE job_id=? AND status='running'", [encodeDatabaseJson(result), jobId]);
+    await dbQuery("UPDATE parent_course_recommendation_jobs SET status='completed',result_json=?,error_text=NULL WHERE job_id=? AND status='running'", [encodeDatabaseJson(result), cleanJobId]);
   } catch (error) {
     const message = error instanceof ApiRouteError ? error.message : "智慧推荐暂未完成，请稍后重试；已有课程可继续阅读。";
     const status = recommendationFailureStatus(error, upstreamStarted);
-    await dbQuery("UPDATE parent_course_recommendation_jobs SET status=?,error_text=? WHERE job_id=? AND status='running'", [status, message.slice(0, 500), jobId]);
+    await dbQuery("UPDATE parent_course_recommendation_jobs SET status=?,error_text=? WHERE job_id=? AND status='running'", [status, message.slice(0, 500), cleanJobId]);
   }
 }
